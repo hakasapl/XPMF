@@ -812,6 +812,16 @@ auto ProjectedGeometry::scaledAlphaThreshold(std::uint8_t original,
     return static_cast<std::uint8_t>((static_cast<std::uint32_t>(original) * lowestAlpha) / VertexLayout::COLOR_MAX);
 }
 
+auto ProjectedGeometry::lowestTestedAlpha(std::uint8_t original) -> std::uint8_t
+{
+    if (original == 0) {
+        return K_MIN_TESTED_ALPHA; // the mesh cuts alpha 0 alone, and so does a threshold of 0 at any alpha above it
+    }
+    // original * lowest >= 255, so that the scaled threshold rounds down to 1 at the least
+    const std::uint32_t keepsOne = (VertexLayout::COLOR_MAX + original - 1U) / original;
+    return static_cast<std::uint8_t>(std::max<std::uint32_t>(K_MIN_TESTED_ALPHA, keepsOne));
+}
+
 void ProjectedGeometry::apply(const Swap& swap)
 {
     using Flag8 = RE::BSShaderProperty::EShaderPropertyFlag8;
@@ -2362,7 +2372,12 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
             cover[index] = coverOf(colorOpenness(index));
         }
         if (receiver.alphaTest) {
-            // Such a shape paints no alpha (all 1), so the lowest value is the lowest alpha it gets
+            // Such a shape paints no alpha (all 1), so the lowest value is the lowest alpha it gets -
+            // never so low that the threshold scaled to it stops being a cut (lowestTestedAlpha)
+            const std::uint8_t lowest = lowestTestedAlpha(receiver.alphaThreshold);
+            for (auto& value : values) {
+                value = std::max(value, lowest);
+            }
             alphaThreshold = scaledAlphaThreshold(receiver.alphaThreshold, *std::ranges::min_element(values));
         }
         const std::uint64_t fingerprint = refinement.has_value()

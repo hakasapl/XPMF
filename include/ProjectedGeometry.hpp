@@ -189,6 +189,8 @@ private:
                                                            so bumps under cover stay bare */
     constexpr static float K_MIN_UP = 0.05F; /**< Below this a surface carries no snow, and dividing by it is
                                                 unwise */
+    constexpr static std::uint8_t K_MIN_TESTED_ALPHA = 8; /**< Lowest vertex alpha an alpha tested shape is
+                                                             masked to (lowestTestedAlpha) */
 
     /**
      * @brief Vtable hook on TESObjectSTAT's TESBoundObject::Clone3D slot
@@ -609,12 +611,31 @@ private:
      * higher. What changes is that on the vertices left at 1 a texel whose alpha lies between the
      * scaled and the original threshold now shows; for the usual cut-out textures (alpha 0 in the
      * gaps, 1 on the wood) that is nothing, and at worst it is a gap's blurred edge at a distant mip.
+     * All of which holds for a lowest alpha of lowestTestedAlpha or more, never for 0.
      *
      * @param original The mesh's threshold
-     * @param lowestAlpha The lowest vertex alpha written to the shape, 0..255
+     * @param lowestAlpha The lowest vertex alpha written to the shape, 1..255
      */
     [[nodiscard]] static auto scaledAlphaThreshold(std::uint8_t original,
                                                    std::uint8_t lowestAlpha) -> std::uint8_t;
+
+    /**
+     * @brief The lowest vertex alpha the projection's mask may give an alpha tested shape
+     *
+     * The snow is just gone at an alpha of (threshold + K_BLEND_FLOOR) / facing, which is 0 on a
+     * material whose threshold sits at the blend floor - a max angle of 120 degrees with a falloff
+     * bias of 0.4, as on Seasonal Landscapes' winter mushrooms. A threshold scaled to that is 0,
+     * and no cut at all: a "greater than" test throws away every pixel at alpha 0 (the whole stem
+     * under a mushroom's cap went invisible), a "greater or equal" one keeps every pixel, the
+     * texture's gaps included. So the mask stops where the scaled threshold is still 1 or more
+     * (wherever the mesh's is above 0), and at K_MIN_TESTED_ALPHA at the least, which keeps the cut
+     * on the most covered vertices within 1 / K_MIN_TESTED_ALPHA of the mesh's. What that costs is
+     * a trace of snow left under cover on such materials only: at 8 / 255 under a threshold at the
+     * floor, an upward face keeps at most 7 % of the blend, and that only where the noise is at 0.
+     *
+     * @param original The mesh's threshold
+     */
+    [[nodiscard]] static auto lowestTestedAlpha(std::uint8_t original) -> std::uint8_t;
 
     /**
      * @brief Swaps a shape's renderer data and brings its shader flags in line with it
