@@ -65,7 +65,8 @@ public:
         std::vector<std::string> excludeEditorIds; /**< ...unless it matches one of these as well; none by default */
         bool pbr {}; /**< ...and, when set, only if Community Shaders' True PBR has a configuration for it. The
                         one kind of profile that patches such a material object's record: its textures are
-                        taken to be made for PBR */
+                        taken to be made for PBR. Without Community Shaders loaded such a profile is ignored,
+                        its LOD materials included */
 
         std::string diffuseTexture; /**< Data relative, lower case, backslashed path of the texture the projection
                                        shows; empty = not replaced, the game's ProjectedDiffuse stays */

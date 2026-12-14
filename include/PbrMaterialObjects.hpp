@@ -29,7 +29,9 @@ namespace XPMF {
  * Community Shaders rejects as malformed still counts, which errs on the side of leaving a
  * material alone.
  *
- * Without Community Shaders in the process the files mean nothing and are ignored.
+ * Without Community Shaders in the process the files mean nothing and are ignored, and so are
+ * the profiles for PBR materials ("pbr"): their textures are PBR ones, which only Community
+ * Shaders' PBR shader can draw.
  */
 class PbrMaterialObjects {
 public:
@@ -40,6 +42,12 @@ public:
      * when every SKSE plugin is in the process
      */
     static void load();
+
+    /**
+     * @brief Whether Community Shaders (CommunityShaders.dll) is in the process; only certain from
+     * kDataLoaded on, as SKSE plugins may load after this one
+     */
+    [[nodiscard]] static auto isCommunityShadersLoaded() -> bool;
 
     /**
      * @brief Whether True PBR has a configuration for a material object

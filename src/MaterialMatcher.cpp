@@ -67,6 +67,18 @@ void MaterialMatcher::onDataLoaded()
     // Material objects Community Shaders' True PBR has a configuration for are not this plugin's
     PbrMaterialObjects::load();
 
+    // A profile for PBR materials is nothing without Community Shaders: its patterns and named
+    // materials take no material then (no material object has a True PBR configuration), and its
+    // LOD materials are passed over below
+    const bool communityShaders = PbrMaterialObjects::isCommunityShadersLoaded();
+    for (const auto& profile : ConfigLoader::getProfiles()) {
+        if (profile.pbr && !communityShaders) {
+            spdlog::info("Profile '{}' is for PBR materials and Community Shaders is not loaded, so the profile is "
+                         "ignored",
+                         profile.label());
+        }
+    }
+
     // How many statics carry each material: for the log only, so a report shows at a glance what
     // a verdict below is worth
     std::unordered_map<const RE::BGSMaterialObject*, std::size_t> usage;
@@ -303,10 +315,10 @@ void MaterialMatcher::onDataLoaded()
     // profile's LOD materials, where the load order has them as single pass records - whichever
     // profile the records themselves went to above, and whether or not True PBR has a
     // configuration for them (Community Shaders applies one to a static's PBR materials in
-    // Clone3D, which LOD shapes never pass through)
+    // Clone3D, which LOD shapes never pass through). A pbr profile's only with Community Shaders
     std::vector<ProjectedLod::Entry> lodEntries;
     for (const auto& profile : ConfigLoader::getProfiles()) {
-        if (profile.lodMaterial.empty()) {
+        if (profile.lodMaterial.empty() || (profile.pbr && !communityShaders)) {
             continue;
         }
         const auto resolve = [&](const std::string& id, std::string_view key) -> RE::BGSMaterialObject* {
