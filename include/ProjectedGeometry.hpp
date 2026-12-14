@@ -236,8 +236,15 @@ private:
      */
     struct Occluder {
         RE::NiPointer<RE::BSTriShape> keepAlive; /**< Let go on the main thread only */
-        Data* pinned {}; /**< The renderer data the raw arrays belong to, with a reference of its own: the
+        Data* pinned {}; /**< The renderer data the shape drew with, with a reference of its own: the
                             shape may be handed a variant while the job runs */
+        const std::uint8_t* vertices {}; /**< ...and its raw arrays, read off it on the main thread. Never read
+                                            through pinned on the worker: another plugin's renderer data may
+                                            borrow a model's arrays and let go of them while the job runs
+                                            (Responsive Foliage 1.1, on restoring a plant it bent, nulls both
+                                            pointers of the copy it made). Whoever owns them is the shape's
+                                            data again by then, and keepAlive holds the shape */
+        const std::uint16_t* indices {};
         std::uint32_t vertexCount {};
         std::uint32_t triangleCount {};
         VertexLayout layout;

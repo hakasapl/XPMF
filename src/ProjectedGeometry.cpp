@@ -1416,10 +1416,13 @@ void ProjectedGeometry::collectReference(RE::TESObjectREFR& ref)
         // own layout (a variant may carry a color the model has not, and a stride to match)
         Data* const source = ProjectedVertexData::sourceOf(shape->data);
         const auto sourceLayout = VertexLayout::from(source->vertexDesc);
-        if (shelter && sourceLayout.has_value() && source->rawIndexData != nullptr) {
+        if (shelter && sourceLayout.has_value() && source->rawVertexData != nullptr
+            && source->rawIndexData != nullptr) {
             ProjectedVertexData::addRef(source);
             gather.occluders.push_back({.keepAlive = RE::NiPointer<RE::BSTriShape> {shape->shape},
                                         .pinned = source,
+                                        .vertices = source->rawVertexData,
+                                        .indices = source->rawIndexData,
                                         .vertexCount = shape->vertexCount,
                                         .triangleCount = shape->triangleCount,
                                         .layout = *sourceLayout,
@@ -1522,6 +1525,8 @@ void ProjectedGeometry::collectWater(RE::NiAVObject& root)
         ProjectedVertexData::addRef(data);
         gather.waters.push_back({.keepAlive = RE::NiPointer<RE::BSTriShape> {shape},
                                  .pinned = data,
+                                 .vertices = data->rawVertexData,
+                                 .indices = data->rawIndexData,
                                  .vertexCount = counts.vertexCount,
                                  .triangleCount = counts.triangleCount,
                                  .layout = *layout,
@@ -1830,10 +1835,9 @@ auto ProjectedGeometry::run(RasterJob& job) -> RasterResult
     std::vector<RE::NiPoint3> world;
     const auto rasterize = [&](const std::vector<Occluder>& occluders, Layers& layers) -> void {
         for (const auto& occluder : occluders) {
-            const std::span<const std::uint8_t> vertices {occluder.pinned->rawVertexData,
-                                                          static_cast<std::size_t>(occluder.layout.stride)
-                                                              * occluder.vertexCount};
-            const std::span<const std::uint16_t> indices {occluder.pinned->rawIndexData,
+            const std::span<const std::uint8_t> vertices {
+                occluder.vertices, static_cast<std::size_t>(occluder.layout.stride) * occluder.vertexCount};
+            const std::span<const std::uint16_t> indices {occluder.indices,
                                                           static_cast<std::size_t>(occluder.triangleCount) * 3};
             world.resize(occluder.vertexCount);
             for (std::uint32_t index = 0; index < occluder.vertexCount; ++index) {
