@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -34,6 +35,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -905,7 +907,8 @@ void ProjectedGeometry::slice()
     s_loading.store(loading, std::memory_order_release);
 
     drainResults();
-    for (std::size_t count = 0; count < K_APPLY_BATCH && !s_swaps.empty(); ++count) {
+    for (std::size_t count = 0; count < (loading ? K_LOADING_APPLY_BATCH : K_APPLY_BATCH) && !s_swaps.empty();
+         ++count) {
         Swap swap = std::move(s_swaps.front());
         s_swaps.pop_front();
         apply(swap);
@@ -1228,16 +1231,20 @@ void ProjectedGeometry::rebuildMap(Cover& cover)
     cover.version = ++s_coverVersion;
 }
 
+auto ProjectedGeometry::playerCell() -> CellCoordinates
+{
+    const auto* const player = RE::PlayerCharacter::GetSingleton();
+    if (player == nullptr) {
+        return {0, 0};
+    }
+    const auto position = player->GetPosition();
+    return {ShelterMap::cellOf(position.x), ShelterMap::cellOf(position.y)};
+}
+
 auto ProjectedGeometry::startGather(Clock::time_point now) -> bool
 {
     // Nearest cell first: what the player can see best is right soonest
-    int playerX = 0;
-    int playerY = 0;
-    if (const auto* const player = RE::PlayerCharacter::GetSingleton(); player != nullptr) {
-        const auto position = player->GetPosition();
-        playerX = ShelterMap::cellOf(position.x);
-        playerY = ShelterMap::cellOf(position.y);
-    }
+    const auto [playerX, playerY] = playerCell();
 
     // Behind a loading screen 3D streams in without pause, and nothing shows: a cell is gathered
     // sooner, and gathered again as more of it arrives
@@ -1687,7 +1694,10 @@ auto ProjectedGeometry::neighborhoodBusy(const Cell& cell) -> bool
 
 void ProjectedGeometry::scheduleReceivers(Clock::time_point now)
 {
-    for (auto& [key, cell] : s_cells) {
+    // Nearest cell first, as they are gathered: once the last roofs are in, the whole grid is ready
+    // to be judged at the same moment
+    std::vector<std::pair<CellKey, std::uint64_t>> ready; // and the field stamp to judge it against
+    for (const auto& [key, cell] : s_cells) {
         if (cell.receivers.empty() || cell.receiversInFlight) {
             continue;
         }
@@ -1706,6 +1716,16 @@ void ProjectedGeometry::scheduleReceivers(Clock::time_point now)
         if (cell.everJudged && neighborhoodBusy(cell) && now - cell.receiversSince < K_RECEIVER_TIMEOUT) {
             continue;
         }
+        ready.emplace_back(key, stamp);
+    }
+    const auto [playerX, playerY] = playerCell();
+    std::ranges::sort(ready, {}, [&](const auto& item) -> int {
+        const Cell& cell = s_cells.at(item.first);
+        return std::max(std::abs(cell.cellX - playerX), std::abs(cell.cellY - playerY));
+    });
+
+    for (const auto& [key, stamp] : ready) {
+        Cell& cell = s_cells.at(key);
 
         ReceiverJob job;
         job.cell = key;
@@ -1724,6 +1744,7 @@ void ProjectedGeometry::scheduleReceivers(Clock::time_point now)
         if (ConfigLoader::isAnyWaterFaded()) {
             fillWater(cell, job.water);
         }
+        job.hurried = s_loading.load(std::memory_order_acquire);
         job.receivers = std::move(cell.receivers);
         cell.receivers.clear();
         cell.receiversInFlight = true;
@@ -2094,13 +2115,22 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
                          / std::max(1.0F - flatGone, MIN_SPAN),
                      EDGE_MARGIN,
                      1.0F - EDGE_MARGIN);
-    // ...and what the fade under cover is bent to pass at a fixed share of its distance, so
-    // that one shelterFade ends the snow as far in on this material as on any other
-    const ShelterMap::Fade straight = ShelterMap::Fade::of(receiver.fade, edgeOpenness);
-    // ...and the same with the snow's edge swinging in and out along the eave (shelterRandomness):
-    // what the roof shelter's openness is read with, once the vertex fix has decided where its
-    // vertices go by the straight one - the swing adds none
-    const ShelterMap::Fade swinging = ShelterMap::Fade::of(receiver.fade, edgeOpenness, receiver.randomness);
+    // The bent fade under cover, which passes that at a fixed share of its distance on any
+    // material: what the vertex fix decides by where its vertices go, and what the colors measure
+    // on their own
+    const ShelterMap::Fade bent = ShelterMap::Fade::of(receiver.fade, edgeOpenness);
+    // ...and the one the roof shelter's openness is read with once they are there: even over most
+    // of its distance, whatever the material, and with the snow's edge swinging in and out along
+    // the eave (shelterRandomness). The shader's blend goes from nothing to all within
+    // K_BLEND_FLOOR of a projection weight of 0, and the noise, averaged over a patch, widens that
+    // by about its own spread. Neither the evenness nor the swing adds a vertex
+    const float halfBlend = (receiver.noiseAmplitude * K_NOISE_SPREAD) - K_BLEND_FLOOR;
+    const auto flatOpenness = [&](float weight) -> float {
+        return (receiver.threshold + (receiver.noiseAmplitude * receiver.meanNoise) + weight - flatGone)
+            / std::max(1.0F - flatGone, MIN_SPAN);
+    };
+    const ShelterMap::Fade drawn
+        = ShelterMap::Fade::even(receiver.fade, flatOpenness(-halfBlend), flatOpenness(halfBlend), receiver.randomness);
     // How far a vertex's color is whitened for its snow, as far as the cover goes: fully where
     // the snow is visibly there, at the edge openness and above, and less as the cover takes it,
     // down to the mesh's own color where it is gone
@@ -2131,7 +2161,7 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
     bool tallied = false; // whether anything takes projection off a vertex, and the openness is to be judged
     if (shelter || colorsOnly) {
         worldPositions(receiver, *layout, positions);
-        bool anyCover = field.initialOpenness(positions, normals, straight, openness);
+        bool anyCover = field.initialOpenness(positions, normals, bent, openness);
         measured.clear();
 
         if (shelter && lead != nullptr) {
@@ -2170,7 +2200,7 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
                             normals.push_back(normal);
                             slope = ShelterMap::Slope::of(normal);
                         }
-                        openness.push_back(field.opennessAt(positions.back(), slope, straight));
+                        openness.push_back(field.opennessAt(positions.back(), slope, bent));
                     }
                     measured.assign(positions.size(), false);
                     for (std::uint32_t index = 0; index < vertexCount; ++index) {
@@ -2220,7 +2250,7 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
                                                        measured,
                                                        indices,
                                                        holdsSnowFrom,
-                                                       straight,
+                                                       bent,
                                                        refinementLimits(vertexCount));
                 if (refinement.has_value()) {
                     indices = refinement->indices;
@@ -2232,18 +2262,17 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
         }
 
         if (anyCover) {
-            // The roof shelter's edge swings along the eave: every vertex, the vertex fix's
-            // included, read again on the swinging fade, where it stands. Which vertices are
-            // covered at all does not change with it
-            const bool swings = shelter && receiver.randomness > 0.0F;
-            if (swings) {
-                (void)field.initialOpenness(positions, normals, swinging, openness);
+            // What the roof shelter draws is the even fade: every vertex, the vertex fix's
+            // included, read again on it, where it stands. Which vertices are covered at all does
+            // not change with it
+            if (shelter) {
+                (void)field.initialOpenness(positions, normals, drawn, openness);
             }
             // What the vertex fix tested stands as measured: left to the settling, a floor's
             // rim would be pulled down to mend the middle of triangles that are no longer
             // there, and a hard edge left along it. The settling is for the rest - what was
             // too narrow or too small to test, and every shape the fix is not for
-            field.settleOpenness(positions, indices, swings ? swinging : straight, edgeOpenness, measured, openness);
+            field.settleOpenness(positions, indices, shelter ? drawn : bent, edgeOpenness, measured, openness);
             if (shelter) {
                 tallied = true;
             } else {
@@ -2449,12 +2478,46 @@ auto ProjectedGeometry::judge(const ShelterMap::Field& field,
     return judgement;
 }
 
+void ProjectedGeometry::shareOut(std::size_t pieces,
+                                 bool hurried,
+                                 const std::function<void(std::size_t,
+                                                          Scratch&)>& work)
+{
+    std::atomic<std::size_t> next {0};
+    const auto takeTurns = [&]() -> void {
+        Scratch scratch;
+        for (std::size_t piece = next.fetch_add(1); piece < pieces; piece = next.fetch_add(1)) {
+            work(piece, scratch);
+        }
+    };
+
+    // Half the machine at most, the other half being busy loading, and nobody for a handful
+    std::vector<std::jthread> helpers; // joined as they go out of scope
+    if (hurried) {
+        const std::size_t threads = std::min({static_cast<std::size_t>(std::thread::hardware_concurrency()) / 2,
+                                              K_MAX_JUDGING_THREADS,
+                                              pieces / K_MIN_SHARE});
+        const int priority
+            = s_loading.load(std::memory_order_acquire) ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+        try {
+            for (std::size_t helper = 1; helper < threads; ++helper) {
+                helpers.emplace_back([&takeTurns, priority]() -> void {
+                    ::SetThreadPriority(::GetCurrentThread(), priority);
+                    takeTurns();
+                });
+            }
+        } catch (const std::system_error&) {
+            // No more threads to be had: those there are, and this one, do it all
+        }
+    }
+    takeTurns();
+}
+
 auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
 {
     ReceiverResult result;
     result.cell = job.cell;
     result.epoch = job.epoch;
-    Scratch scratch;
 
     const auto commit = [&](Receiver& receiver, Judgement& judgement) -> void {
         result.unmet = result.unmet || judgement.unmet;
@@ -2483,6 +2546,10 @@ auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
         }
         judgement = Judgement {};
     };
+    // What every receiver comes to, by its index: judged in any order, on any thread, and committed
+    // once all of them are
+    std::vector<Judgement> judged(job.receivers.size());
+    std::atomic<bool> anyTwinFailed {false};
 
     // The water a receiver is judged against besides its cover, where its profile keeps the
     // projection out of it
@@ -2493,17 +2560,11 @@ auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
     // Shapes that draw one another's triangles are judged as one: the leader first, then its
     // twins cut like it (ShelterTwins). A twin that cannot be, this time round, holds the leader
     // back to the model's triangles too, so that the two never disagree
-    std::vector<bool> grouped(job.receivers.size(), false);
-    std::vector<Judgement> judgements;
-    for (TwinGroup& twins : twinGroups(job.receivers)) {
-        grouped[twins.leader] = true;
-        for (const std::size_t follower : twins.followers) {
-            grouped[follower] = true;
-        }
+    const auto judgeTwins = [&](const TwinGroup& twins, Scratch& scratch) -> void {
+        std::vector<Judgement> judgements;
         Lead lead;
         Judgement leaderJudgement = judge(
             job.field, waterOf(twins.leader), job.receivers[twins.leader], scratch, !twins.held, nullptr, &lead);
-        judgements.clear();
         bool failed = false;
         for (const std::size_t follower : twins.followers) {
             judgements.push_back(judge(job.field,
@@ -2527,7 +2588,7 @@ auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
                 judgements.push_back(
                     judge(job.field, waterOf(follower), job.receivers[follower], scratch, false, nullptr, nullptr));
             }
-            result.unmet = true;
+            anyTwinFailed.store(true, std::memory_order_relaxed);
         }
         if (failed || twins.held) {
             s_twinsHeld.fetch_add(1, std::memory_order_relaxed);
@@ -2563,18 +2624,43 @@ auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
                 carried,
                 why);
         }
-        commit(job.receivers[twins.leader], leaderJudgement);
+        judged[twins.leader] = leaderJudgement;
         for (std::size_t item = 0; item < twins.followers.size(); ++item) {
-            commit(job.receivers[twins.followers[item]], judgements[item]);
+            judged[twins.followers[item]] = judgements[item];
         }
+    };
+
+    // A piece of work is a group of twins or a shape on its own, the groups first: that is also the
+    // order they are committed in, so that twins change what they draw together
+    const std::vector<TwinGroup> groups = twinGroups(job.receivers);
+    std::vector<bool> grouped(job.receivers.size(), false);
+    std::vector<std::size_t> order;
+    order.reserve(job.receivers.size());
+    for (const TwinGroup& twins : groups) {
+        order.push_back(twins.leader);
+        order.insert(order.end(), twins.followers.begin(), twins.followers.end());
     }
+    for (const std::size_t index : order) {
+        grouped[index] = true;
+    }
+    const std::size_t inGroups = order.size();
     for (std::size_t index = 0; index < job.receivers.size(); ++index) {
-        if (grouped[index]) {
-            continue;
+        if (!grouped[index]) {
+            order.push_back(index);
         }
-        Judgement judgement = judge(job.field, waterOf(index), job.receivers[index], scratch, true, nullptr, nullptr);
-        commit(job.receivers[index], judgement);
     }
+    shareOut(groups.size() + (order.size() - inGroups), job.hurried, [&](std::size_t piece, Scratch& scratch) -> void {
+        if (piece < groups.size()) {
+            judgeTwins(groups[piece], scratch);
+            return;
+        }
+        const std::size_t index = order[inGroups + (piece - groups.size())];
+        judged[index] = judge(job.field, waterOf(index), job.receivers[index], scratch, true, nullptr, nullptr);
+    });
+    for (const std::size_t index : order) {
+        commit(job.receivers[index], judged[index]);
+    }
+    result.unmet = result.unmet || anyTwinFailed.load(std::memory_order_relaxed);
 
     result.receivers = std::move(job.receivers);
     return result;

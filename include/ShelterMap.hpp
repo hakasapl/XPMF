@@ -51,11 +51,43 @@ public:
                                                    fits under */
     constexpr static float K_NOTHING = std::numeric_limits<float>::lowest(); /**< Node no triangle covers */
     constexpr static int K_EDGE_SAMPLES = 12; /**< Points tested along a triangle edge that crosses a drip line */
-    constexpr static float K_EDGE_DEPTH = 0.5F; /**< The share of the fade distance, in from the drip line, at which
-                                                   the projection is visibly half gone on a flat surface, whatever
-                                                   the material (see Fade) */
+    constexpr static float K_EDGE_DEPTH = 0.5F; /**< The share of its distance at which a bent fade (Fade::of) has
+                                                   the projection visibly half gone on a flat surface, whatever the
+                                                   material */
+    constexpr static float K_EVEN_SHARE = 0.8F; /**< The share of its distance over which an even fade (Fade::even)
+                                                   thins the projection, down to nothing at the far end; before
+                                                   that it is all there */
+
+    constexpr static int K_GROUP = 8; /**< Lattice nodes per side of a group (Tops) */
+    constexpr static int K_GROUPS = K_CELLS / K_GROUP; /**< Groups per cell side; a cell's last row of nodes, its
+                                                          neighbor's first, is in the neighbor's groups */
 
     using Heights = std::vector<float>; /**< K_NODES x K_NODES top surface heights, row major (y, then x) */
+
+    /**
+     * @brief A cell's finished map: its heights, and how low and how high they run in every group
+     * of K_GROUP x K_GROUP nodes
+     *
+     * How far a point is under cover is how far off the nearest open column is, and under a wide
+     * roof with a wide fade that is a thousand columns looked at to find none. The groups answer
+     * for sixty-four at a time: one whose lowest top is still over the point has no open column,
+     * one whose highest is not has nothing but, and only one the roof's edge runs through is
+     * looked into. The answer is the one that looking at every column gives.
+     */
+    struct Tops {
+        /**
+         * @brief How low and how high the nodes of one group top out
+         */
+        struct Range {
+            float lowest {};
+            float highest {};
+        };
+
+        explicit Tops(Heights heights);
+
+        Heights nodes; /**< As the layers have them */
+        std::vector<Range> groups; /**< K_GROUPS x K_GROUPS, row major */
+    };
 
     /**
      * @brief Height field under construction for one target cell
@@ -114,17 +146,28 @@ public:
      * @brief How the projection falls off under cover: over what distance, and along what curve
      *
      * Openness falls from 1 at the drip line to 0 one distance in. What shows of that is the
-     * material's business: snow is visibly gone where openness passes the material's edge value,
-     * and that value runs from 0.2 on a rock that holds snow at any tilt to 0.7 on a table top.
-     * On one curve for all, one shelterFade would end the snow 0.7 of the way in on the rock and
-     * 0.4 of the way in on the table standing next to it. So the curve is bent to the material:
-     * the plain falloff - a smooth step, a half at half the distance - is raised to the power
-     * that takes it through the edge value at K_EDGE_DEPTH of the distance. The snow's edge then
-     * lies there on everything, which is where settleOpenness has always aimed to put it.
+     * material's business: the shader has the projection all there down to one openness and gone
+     * at another not far below, somewhere between 0.1 and 0.5 on a rock that holds snow at any
+     * tilt and much higher on a table top. A curve that knew nothing of that would spend most of
+     * the distance where nothing changes and take the snow away in a narrow band. There are two,
+     * and both go by the material:
+     *
+     * The even fade (even) is what the roof shelter draws. The projection is whole for the first
+     * fifth of the distance, and from there what shows of it thins in a straight line, to nothing
+     * at the far end.
+     *
+     * The bent fade (of) is a smooth step raised to the power that takes it through the material's
+     * edge value at K_EDGE_DEPTH of the distance. It is a narrow edge with its middle in a known
+     * place: what a waterline is (WaterMask), and what the vertex fix goes by.
      */
     struct Fade {
         float distance {}; /**< World units under cover over which openness falls to 0; 0 is a hard edge */
-        float power {1.0F}; /**< What the plain falloff is raised to; 1 leaves it plain */
+        float power {1.0F}; /**< Bent: what the plain falloff is raised to; 1 leaves it plain */
+        bool isEven {}; /**< Which of the two it is */
+        float gone {}; /**< Even: openness from which down nothing of the projection shows on a flat surface */
+        float whole {1.0F}; /**< Even: openness from which up all of it does; above 1 on a material that never
+                               shows it whole */
+        float edgeShare {K_EDGE_DEPTH}; /**< The share of the distance at which the projection is visibly half gone */
         float edgeThrow {}; /**< The profile's shelterRandomness: world units the snow's edge swings in and out by
                             at most (distanceAt); 0 keeps it where the fade puts it */
 
@@ -138,13 +181,24 @@ public:
                                      float edgeThrow = 0.0F) -> Fade;
 
         /**
+         * @param distance The profile's shelterFade
+         * @param gone Openness from which down nothing shows on a flat surface of the material
+         * @param whole Openness from which up the projection is all there
+         * @param edgeThrow The profile's shelterRandomness
+         */
+        [[nodiscard]] static auto even(float distance,
+                                       float gone,
+                                       float whole,
+                                       float edgeThrow) -> Fade;
+
+        /**
          * @brief The distance at a spot, swung by swing() there so that the snow's edge lies up to
-         * edgeThrow deeper or shallower than K_EDGE_DEPTH of the distance
+         * edgeThrow deeper or shallower than edgeShare of the distance
          *
          * Wind does not carry snow in under an eave evenly, and a snow line at one depth all along
          * a roof reads as a ruler's edge. So the distance the snow fades over swings in and out
-         * along the eave, and with it the depth the snow's edge lies at, which is K_EDGE_DEPTH of
-         * it: by twice the throw, for the edge to move by the throw. Inwards that is all; outwards
+         * along the eave, and with it the depth the snow's edge lies at, which is edgeShare of
+         * it: by the throw over that share, for the edge to move by the throw. Inwards that is all; outwards
          * the edge cannot pass the drip line (nothing in the open is touched), so a swing that
          * takes it shallower than three quarters of its usual depth eases it towards a quarter of
          * it instead, and a large throw rounds the wave off short of the drip line rather than
@@ -154,10 +208,16 @@ public:
 
         /**
          * @brief Openness at a depth past where the fade begins: 1 at 0 and before it, 0 from the
-         * distance on, the bent falloff in between - what a point that far under cover gets, with
+         * distance on, the falloff in between - what a point that far under cover gets, with
          * the distance as it is (no swing)
          */
         [[nodiscard]] auto at(float depth) const -> float;
+
+        /**
+         * @brief How much of the projection an even fade's material shows on a flat surface in the
+         * open, 0..1
+         */
+        [[nodiscard]] auto shownInTheOpen() const -> float;
     };
 
     /**
@@ -195,8 +255,7 @@ public:
     struct Field {
         int centerX {}; /**< Cell X of the middle map */
         int centerY {}; /**< Cell Y of the middle map */
-        std::array<std::shared_ptr<const Heights>, K_BLOCK_CELLS> maps; /**< Row major; nullptr where no map exists
-                                                                          yet */
+        std::array<std::shared_ptr<const Tops>, K_BLOCK_CELLS> maps; /**< Row major; nullptr where no map exists yet */
 
         /**
          * @brief Per vertex openness (1 in the open .. 0 deep under cover) of one mesh, the first
@@ -241,7 +300,7 @@ public:
          * The third step walks every triangle edge that joins an open and a covered vertex,
          * finds where along it cover actually begins, and raises the covered vertex's openness
          * just enough that the interpolated value crosses edgeOpenness where the fade itself
-         * does (K_EDGE_DEPTH of its distance past the drip line) rather than somewhere out in the
+         * does (edgeShare of its distance past the drip line) rather than somewhere out in the
          * open. It runs after the second, so whatever that took from a vertex next to the open,
          * the drip line on that edge stays put.
          *
@@ -252,7 +311,8 @@ public:
          * plank. So the fourth step lowers the open end of such an edge instead, just enough for
          * the crossing to land where the third step wanted it. Only an open vertex standing on
          * the drip line is touched: along every edge from it, the open surface stays within half
-         * a fade (or a spacing) of cover, so what it thins is a strip that wide along the eave.
+         * a fade (a spacing at least, two at most) of cover, so what it thins is a strip that wide
+         * along the eave.
          * A vertex with an edge running away from cover - a courtyard corner, a plank end well
          * clear of the roof - is anchored in the open and keeps its snow. Edges running along an
          * eave do not anchor: their whole length is close to cover.
@@ -323,6 +383,27 @@ public:
                                  int nodeY) const -> float;
 
         /**
+         * @brief The map of a cell of the block; nullptr where none exists or the cell is not of it
+         */
+        [[nodiscard]] auto mapOf(int cellX,
+                                 int cellY) const -> const Tops*;
+
+        /**
+         * @brief The squared distance from a point to the nearest lattice column that is covered at
+         * the point's height, or to the nearest that is open
+         *
+         * @param point The point
+         * @param slope The tilt of the surface the point lies on
+         * @param covered Which of the two to look for
+         * @param reach How far to look
+         * @return float reach squared where there is none that near
+         */
+        [[nodiscard]] auto nearestColumnSq(const RE::NiPoint3& point,
+                                           const Slope& slope,
+                                           bool covered,
+                                           float reach) const -> float;
+
+        /**
          * @brief The height a column has to top out above to shelter a point: where the point's
          * own surface passes the column, plus K_CLEARANCE
          */
@@ -350,10 +431,10 @@ public:
         /**
          * @brief How far inside cover a world space point is
          *
-         * @param point The point
+         * @param point The point, taken to be under cover (isCovered)
          * @param slope The tilt of the surface the point lies on
          * @param reach The farthest distance worth reporting (the fade distance plus a spacing)
-         * @return float 0 in the open; otherwise the distance to the nearest lattice column that
+         * @return float The distance to the nearest lattice column that
          *         is open at the point's height, less half a spacing (the drip line runs
          *         somewhere between that column and the covered one before it), never above
          *         reach less that half spacing and never below 0
@@ -435,12 +516,12 @@ public:
                                     bool maskable) -> Verdict;
 
     /**
-     * @brief Element-wise maximum of a cell's layers
+     * @brief A cell's map: the element-wise maximum of its layers
      *
-     * @return std::shared_ptr<const Heights> nullptr when no layer holds anything
+     * @return std::shared_ptr<const Tops> nullptr when no layer holds anything
      */
     [[nodiscard]] static auto combine(const std::vector<std::shared_ptr<const Heights>>& layers)
-        -> std::shared_ptr<const Heights>;
+        -> std::shared_ptr<const Tops>;
 
 private:
     /**
