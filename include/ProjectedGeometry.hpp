@@ -575,8 +575,8 @@ private:
      * @brief Whether a shape draws another plugin's data just now (KnownShapes, ProjectedVertexData::isPinned),
      * and is to be left alone until it draws its own again
      *
-     * A shape not seen before is put on record with what it draws. Any thread, for a clone not yet
-     * handed to the scene; the main thread otherwise.
+     * A shape not seen before - a static's is, from Clone3D on - is put on record with what it
+     * draws. Main thread only.
      */
     [[nodiscard]] static auto isBorrowed(RE::BSTriShape& shape) -> bool;
 

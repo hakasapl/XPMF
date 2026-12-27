@@ -408,7 +408,25 @@ auto ProjectedGeometry::Clone3DHook::thunk(RE::TESBoundObject* base,
     if (stat == nullptr) {
         return root;
     }
-    // Seasons of Skyrim's winter snow first: it goes over whatever the base form's own material
+    // What each shape draws goes on record first, for the cell pass. Fresh from the engine that is
+    // the model's own data, never a variant, so there is no need to ask the variants' registry
+    // what it is of: its lock is held while a buffer is built, and every static comes through here
+    bool outside = false;
+    if (s_cellPass.load(std::memory_order_acquire)) {
+        const auto* const cell = ref->GetParentCell();
+        outside = cell == nullptr || !cell->IsInteriorCell();
+    }
+    if (outside) {
+        forEachLeaf(*root, K_MAX_NODES_PER_REF, false, [](RE::NiAVObject& leaf) -> void {
+            auto* const shape = leaf.AsTriShape();
+            const Data* const data = shape != nullptr ? shape->GetGeometryRuntimeData().rendererData : nullptr;
+            if (data != nullptr && !ProjectedVertexData::isPinned(data)) {
+                static_cast<void>(KnownShapes::drawsOwn(*shape, data));
+            }
+        });
+    }
+
+    // Seasons of Skyrim's winter snow next: it goes over whatever the base form's own material
     // had the engine project
     const RE::NiMatrix3 placed = placedRotation(ref);
     if (!dressWinterSnow(*root, stat, placed)) {
@@ -420,22 +438,12 @@ auto ProjectedGeometry::Clone3DHook::thunk(RE::TESBoundObject* base,
     // Any static may be a roof: new 3D in a cell means its height layers are out of date. The
     // cell is the one the reference stands in, not the one that owns it - a large reference is
     // owned by the sky cell, which has no place on the grid (see startGather)
-    if (s_cellPass.load(std::memory_order_acquire)) {
-        const auto* const cell = ref->GetParentCell();
-        if (cell == nullptr || !cell->IsInteriorCell()) {
-            // What each shape draws goes on record now, while it can only be its own (a shared
-            // variant it was just given counts as the model's)
-            forEachLeaf(*root, K_MAX_NODES_PER_REF, false, [](RE::NiAVObject& leaf) -> void {
-                if (auto* const shape = leaf.AsTriShape(); shape != nullptr) {
-                    static_cast<void>(isBorrowed(*shape));
-                }
-            });
-            const auto position = ref->GetPosition();
-            const CellKey key = keyOf(ShelterMap::cellOf(position.x), ShelterMap::cellOf(position.y));
-            const std::scoped_lock lock(s_queueMutex);
-            if (s_touched.empty() || s_touched.back() != key) {
-                s_touched.push_back(key);
-            }
+    if (outside) {
+        const auto position = ref->GetPosition();
+        const CellKey key = keyOf(ShelterMap::cellOf(position.x), ShelterMap::cellOf(position.y));
+        const std::scoped_lock lock(s_queueMutex);
+        if (s_touched.empty() || s_touched.back() != key) {
+            s_touched.push_back(key);
         }
     }
     return root;
