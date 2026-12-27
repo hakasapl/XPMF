@@ -199,6 +199,16 @@ public:
     [[nodiscard]] static auto sourceOf(Data* data) -> Data*;
 
     /**
+     * @brief Whether renderer data is pinned by a reference count no number of shapes comes to
+     *
+     * That is how Interactive Foliage keeps the engine from freeing data it owns. KnownShapes
+     * tells borrowed data in general, but takes what a shape is first seen with for its own; this
+     * is for a shape first seen with such data on it - the moving pieces of a bent plant, which
+     * are shapes of their own, above all.
+     */
+    [[nodiscard]] static auto isPinned(const Data* data) -> bool;
+
+    /**
      * @brief Whether renderer data is a variant built for a shape whose Vertex_Colors flag was off
      *
      * Such a shape only shows colors because this plugin switched them on for the variant's sake,
@@ -269,6 +279,10 @@ private:
                                                                                 and index data (held twice: once
                                                                                 by the GPU, once as the engine's
                                                                                 CPU copy) before custom() declines */
+    constexpr static std::uint32_t K_PINNED_REFS = std::uint32_t {1} << 24U; /**< References (isPinned): one is a
+                                                                                shape as a rule, and this many
+                                                                                shapes would take gigabytes;
+                                                                                Interactive Foliage pins at 2^30 */
     constexpr static float K_WHITEN_REACH = 0.3F; /**< How far below Shape::snowFrom, in facing, a vertex's color
                                                      starts to whiten (whitenWeight) */
     constexpr static float K_ORIENTATION_STEPS = 1024.0F; /**< Steps per unit that a shared variant's up and

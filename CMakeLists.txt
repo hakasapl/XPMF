@@ -63,6 +63,7 @@ set(sources
     "src/ConfigLoader.cpp"
     "src/EditorIdLookup.cpp"
     "src/IniSettings.cpp"
+    "src/KnownShapes.cpp"
     "src/main.cpp"
     "src/MaterialClassifier.cpp"
     "src/MaterialMatcher.cpp"
