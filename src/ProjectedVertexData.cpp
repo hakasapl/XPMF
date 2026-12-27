@@ -387,6 +387,11 @@ auto ProjectedVertexData::sourceOf(Data* data) -> Data*
     return found != s_variants.end() ? found->second.source : data;
 }
 
+auto ProjectedVertexData::isForeign(const Data* data) -> bool
+{
+    return data != nullptr && data->refCount >= K_FOREIGN_REFS;
+}
+
 auto ProjectedVertexData::isForColorlessShape(const Data* data) -> bool
 {
     const std::scoped_lock lock(s_lock);

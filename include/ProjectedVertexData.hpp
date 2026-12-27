@@ -199,6 +199,24 @@ public:
     [[nodiscard]] static auto sourceOf(Data* data) -> Data*;
 
     /**
+     * @brief Whether renderer data is another plugin's own record rather than the engine's
+     *
+     * A reference is what keeps renderer data alive, and all this plugin has to hold it by. That
+     * is worth nothing on a record another plugin keeps inside an object of its own and frees when
+     * it sees fit: Interactive Foliage has a plant draw one while pieces of it are bent, and
+     * destroys it a few seconds after, whoever counts on it. (Two crash reports of December 2026,
+     * a source read after it was gone by the worker and by the next gather, came from a setup with
+     * it installed and fit that; neither says who freed the source.) Such a record starts from a
+     * reference count no number of shapes comes to, so that the engine never frees it, and that is
+     * what it is told by. It is never to be pinned, read past the call that found it, made a
+     * variant of, or replaced: its owner puts the model's data back by itself, and only where it
+     * finds its own.
+     *
+     * @param data What a shape draws with right now
+     */
+    [[nodiscard]] static auto isForeign(const Data* data) -> bool;
+
+    /**
      * @brief Whether renderer data is a variant built for a shape whose Vertex_Colors flag was off
      *
      * Such a shape only shows colors because this plugin switched them on for the variant's sake,
@@ -269,6 +287,11 @@ private:
                                                                                 and index data (held twice: once
                                                                                 by the GPU, once as the engine's
                                                                                 CPU copy) before custom() declines */
+    constexpr static std::uint32_t K_FOREIGN_REFS = std::uint32_t {1} << 24U; /**< A reference count the engine's
+                                                                                 own data never gets near, one per
+                                                                                 shape drawing it; Interactive
+                                                                                 Foliage's records start at 2^30
+                                                                                 (isForeign) */
     constexpr static float K_WHITEN_REACH = 0.3F; /**< How far below Shape::snowFrom, in facing, a vertex's color
                                                      starts to whiten (whitenWeight) */
     constexpr static float K_ORIENTATION_STEPS = 1024.0F; /**< Steps per unit that a shared variant's up and

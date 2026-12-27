@@ -623,6 +623,10 @@ auto ProjectedGeometry::view(RE::NiAVObject& object) -> std::optional<ShapeView>
     if (geometry.skinInstance != nullptr || data == nullptr || data->rawVertexData == nullptr) {
         return std::nullopt;
     }
+    // ...of its own: another plugin's is gone whenever that plugin is done with it
+    if (ProjectedVertexData::isForeign(data)) {
+        return std::nullopt;
+    }
     // ...and both of their D3D buffers. A shape that has lost one draws nothing, and the engine's
     // CreateTriShape takes its reference on the index buffer without asking whether there is one
     // (a crash report of 2026-10-02, on a DynDOLOD LOD model)
@@ -693,6 +697,21 @@ auto ProjectedGeometry::view(RE::NiAVObject& object) -> std::optional<ShapeView>
                       .keepAlpha = keepAlpha,
                       .refinable = type == RE::BSGeometry::Type::kTriShape,
                       .alphaTest = alphaTest};
+}
+
+auto ProjectedGeometry::isBorrowed(RE::NiAVObject& object) -> bool
+{
+    auto* const shape = object.AsTriShape();
+    if (shape == nullptr || !ProjectedVertexData::isForeign(shape->GetGeometryRuntimeData().rendererData)) {
+        return false;
+    }
+    static std::atomic<bool> loggedForeign {false};
+    if (!loggedForeign.exchange(true)) {
+        spdlog::info("Shape '{}' draws another plugin's vertex data just now (Interactive Foliage does this to a plant "
+                     "while it is bent); such a shape is left alone and looked at again later. This was the first",
+                     shape->name.empty() ? "(unnamed)" : shape->name.c_str());
+    }
+    return true;
 }
 
 auto ProjectedGeometry::isPlainAlphaTest(const RE::NiAlphaProperty& alpha) -> bool
@@ -828,6 +847,17 @@ void ProjectedGeometry::apply(const Swap& swap)
     RE::BSTriShape& shape = *swap.shape;
     Data* const data = swap.data;
     const bool projected = swap.projected;
+
+    // Another plugin may have given the shape data of its own since the gather. Replaced, that
+    // plugin would not find it to put the model's back, and the shape would draw this variant by
+    // the other data's counts: the swap is dropped, and the shape judged anew once it is itself
+    if (isBorrowed(shape)) {
+        ProjectedVertexData::release(data);
+        if (const auto cell = s_cells.find(swap.cell); cell != s_cells.end()) {
+            cell->second.recheckAt = Clock::now() + K_FOREIGN_RECHECK;
+        }
+        return;
+    }
 
     // An alpha tested shape's threshold goes with the vertex alpha it is about to get, and ahead
     // of it: the alpha alone would cut the shape away. A shape that cannot have its threshold
@@ -1406,6 +1436,10 @@ void ProjectedGeometry::collectReference(RE::TESObjectREFR& ref)
 
     // Hidden subtrees render nothing (harvested states, editor markers), so they are skipped
     forEachLeaf(*root, K_MAX_NODES_PER_REF, true, [&](RE::NiAVObject& object) -> void {
+        if (isBorrowed(object)) {
+            gather.foreign = true;
+            return;
+        }
         const auto shape = view(object);
         if (!shape.has_value()) {
             return;
@@ -1509,6 +1543,10 @@ void ProjectedGeometry::collectWater(RE::NiAVObject& root)
             || geometry.skinInstance != nullptr) {
             return;
         }
+        if (isBorrowed(object)) {
+            gather.foreign = true;
+            return;
+        }
         auto* const data = geometry.rendererData;
         const auto layout = data != nullptr ? VertexLayout::from(data->vertexDesc) : std::nullopt;
         const auto& counts = shape->GetTrishapeRuntimeData();
@@ -1566,6 +1604,8 @@ void ProjectedGeometry::finishGather(Clock::time_point now)
     }
     if (first) {
         cell.recheckAt = now + K_SETTLE_RECHECK;
+    } else if (gather.foreign) {
+        cell.recheckAt = now + K_FOREIGN_RECHECK;
     }
 
     // Listed by shape, so that two gathers that found the same shapes list them alike, however
@@ -2466,6 +2506,7 @@ auto ProjectedGeometry::run(ReceiverJob& job) -> ReceiverResult
             return;
         }
         result.swaps.push_back({
+            .cell = job.cell,
             .shape = receiver.keepAlive,
             .data = judgement.wanted,
             .projected = judgement.projected,

@@ -175,6 +175,8 @@ private:
                                                                                 without pause and nothing shows */
     constexpr static std::chrono::milliseconds K_LOADING_DIRTY_WAIT {500};
     constexpr static std::chrono::seconds K_SETTLE_RECHECK {5}; /**< One more gather this long after the first */
+    constexpr static std::chrono::seconds K_FOREIGN_RECHECK {5}; /**< ...and one this long after a shape was found
+                                                                    drawing another plugin's data */
     constexpr static std::chrono::seconds K_RECEIVER_TIMEOUT {6}; /**< Receivers stop waiting for busy neighbors */
     constexpr static std::chrono::seconds K_GRID_RESCAN {1}; /**< Loaded grid poll when no event asked for one */
     constexpr static std::chrono::seconds K_GARBAGE_INTERVAL {10}; /**< Unused variants are freed this often */
@@ -321,6 +323,7 @@ private:
      * @brief One renderer data swap waiting for the main thread
      */
     struct Swap {
+        CellKey cell {}; /**< Whose receiver the shape is: looked at again if the swap cannot be made */
         RE::NiPointer<RE::BSTriShape> shape;
         Data* data {}; /**< Carries a reference, consumed by ProjectedVertexData::install */
         bool projected {true}; /**< Whether the shape is to have projected snow */
@@ -401,6 +404,7 @@ private:
         std::vector<RE::NiPointer<RE::TESObjectREFR>> refs;
         std::size_t next {};
         bool unready {};
+        bool foreign {}; /**< Whether a shape was passed over for drawing another plugin's data just now */
         std::vector<Occluder> occluders;
         std::vector<Occluder> waters; /**< Placed water surfaces, rasterized like the occluders */
         std::vector<Receiver> receivers;
@@ -562,6 +566,12 @@ private:
      * @brief Looks at a scene graph object; std::nullopt for anything but a rigid, lit, plain tri shape
      */
     [[nodiscard]] static auto view(RE::NiAVObject& object) -> std::optional<ShapeView>;
+
+    /**
+     * @brief Whether a shape draws another plugin's data just now (ProjectedVertexData::isForeign), and is
+     * to be left alone until it draws its own again
+     */
+    [[nodiscard]] static auto isBorrowed(RE::NiAVObject& object) -> bool;
 
     /**
      * @brief Whether an alpha property does nothing but cut pixels whose alpha falls below its threshold
