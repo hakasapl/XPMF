@@ -2,6 +2,7 @@
 
 #include "ConfigLoader.hpp"
 #include "EditorIdLookup.hpp"
+#include "KnownShapes.hpp"
 #include "MaterialClassifier.hpp"
 #include "ProjectedVertexData.hpp"
 #include "SeasonsOfSkyrim.hpp"
@@ -422,6 +423,13 @@ auto ProjectedGeometry::Clone3DHook::thunk(RE::TESBoundObject* base,
     if (s_cellPass.load(std::memory_order_acquire)) {
         const auto* const cell = ref->GetParentCell();
         if (cell == nullptr || !cell->IsInteriorCell()) {
+            // What each shape draws goes on record now, while it can only be its own (a shared
+            // variant it was just given counts as the model's)
+            forEachLeaf(*root, K_MAX_NODES_PER_REF, false, [](RE::NiAVObject& leaf) -> void {
+                if (auto* const shape = leaf.AsTriShape(); shape != nullptr) {
+                    static_cast<void>(isBorrowed(*shape));
+                }
+            });
             const auto position = ref->GetPosition();
             const CellKey key = keyOf(ShelterMap::cellOf(position.x), ShelterMap::cellOf(position.y));
             const std::scoped_lock lock(s_queueMutex);
@@ -519,7 +527,8 @@ void ProjectedGeometry::dressClone(RE::NiAVObject& root,
         // ...and only those that show their colors the shared variant: enabling colors on the
         // rest waits for the cell pass, which knows the alpha
         const auto shape = view(object);
-        if (!shape.has_value() || !shape->shader->flags.all(ShaderFlag::kProjectedUV, ShaderFlag::kVertexColors)) {
+        if (!shape.has_value() || !shape->shader->flags.all(ShaderFlag::kProjectedUV, ShaderFlag::kVertexColors)
+            || ProjectedVertexData::isPinned(shape->data)) {
             return;
         }
         // Which way is up for the shape where the reference will stand: the root takes the
@@ -623,10 +632,6 @@ auto ProjectedGeometry::view(RE::NiAVObject& object) -> std::optional<ShapeView>
     if (geometry.skinInstance != nullptr || data == nullptr || data->rawVertexData == nullptr) {
         return std::nullopt;
     }
-    // ...of its own: another plugin's is gone whenever that plugin is done with it
-    if (ProjectedVertexData::isForeign(data)) {
-        return std::nullopt;
-    }
     // ...and both of their D3D buffers. A shape that has lost one draws nothing, and the engine's
     // CreateTriShape takes its reference on the index buffer without asking whether there is one
     // (a crash report of 2026-10-02, on a DynDOLOD LOD model)
@@ -699,17 +704,23 @@ auto ProjectedGeometry::view(RE::NiAVObject& object) -> std::optional<ShapeView>
                       .alphaTest = alphaTest};
 }
 
-auto ProjectedGeometry::isBorrowed(RE::NiAVObject& object) -> bool
+auto ProjectedGeometry::isBorrowed(RE::BSTriShape& shape) -> bool
 {
-    auto* const shape = object.AsTriShape();
-    if (shape == nullptr || !ProjectedVertexData::isForeign(shape->GetGeometryRuntimeData().rendererData)) {
+    Data* const data = shape.GetGeometryRuntimeData().rendererData;
+    if (data == nullptr) {
         return false;
     }
-    static std::atomic<bool> loggedForeign {false};
-    if (!loggedForeign.exchange(true)) {
-        spdlog::info("Shape '{}' draws another plugin's vertex data just now (Interactive Foliage does this to a plant "
-                     "while it is bent); such a shape is left alone and looked at again later. This was the first",
-                     shape->name.empty() ? "(unnamed)" : shape->name.c_str());
+    // Pinned data first: it is never anyone's own, and must not go on record as that
+    const bool pinned = ProjectedVertexData::isPinned(data);
+    if (!pinned && KnownShapes::drawsOwn(shape, ProjectedVertexData::sourceOf(data))) {
+        return false;
+    }
+    static std::atomic<bool> loggedBorrowed {false};
+    if (!loggedBorrowed.exchange(true)) {
+        spdlog::info("Shape '{}' draws another plugin's vertex data just now ({}), as the foliage mods have a plant do "
+                     "while it is bent; such a shape is left alone and looked at again later. This was the first",
+                     shape.name.empty() ? "(unnamed)" : shape.name.c_str(),
+                     pinned ? "data with a pinned reference count" : "not the data it was first seen with");
     }
     return true;
 }
@@ -854,7 +865,7 @@ void ProjectedGeometry::apply(const Swap& swap)
     if (isBorrowed(shape)) {
         ProjectedVertexData::release(data);
         if (const auto cell = s_cells.find(swap.cell); cell != s_cells.end()) {
-            cell->second.recheckAt = Clock::now() + K_FOREIGN_RECHECK;
+            cell->second.recheckAt = Clock::now() + K_BORROWED_RECHECK;
         }
         return;
     }
@@ -893,7 +904,7 @@ void ProjectedGeometry::apply(const Swap& swap)
     if (projected) {
         s_switchedOff.erase(&shape);
     } else {
-        s_switchedOff.try_emplace(&shape, swap.shape);
+        s_switchedOff.insert(&shape);
     }
 
     // A variant always has colors worth showing (white wherever the mesh had none); a shape whose
@@ -941,6 +952,9 @@ void ProjectedGeometry::slice()
         apply(swap);
     }
     retireSome();
+    for (const auto& shape : KnownShapes::sweep()) {
+        s_switchedOff.erase(shape.get());
+    }
 
     std::vector<CellKey> touched;
     {
@@ -969,10 +983,8 @@ void ProjectedGeometry::slice()
 
     if (now >= s_nextGarbage) {
         ProjectedVertexData::collectGarbage();
-        // A copied alpha property only this registry still holds was a shape's that is gone, and a
-        // shape only the switched-off list still holds is gone itself
+        // A copied alpha property only this registry still holds was a shape's that is gone
         std::erase_if(s_alphaTests, [](const auto& item) -> bool { return item.second.property->GetRefCount() <= 1; });
-        std::erase_if(s_switchedOff, [](const auto& item) -> bool { return item.second->GetRefCount() <= 1; });
         s_nextGarbage = now + K_GARBAGE_INTERVAL;
 
         if (const auto builds = s_refinedBuilds.load(std::memory_order_relaxed); builds != s_loggedRefinedBuilds) {
@@ -1436,12 +1448,12 @@ void ProjectedGeometry::collectReference(RE::TESObjectREFR& ref)
 
     // Hidden subtrees render nothing (harvested states, editor markers), so they are skipped
     forEachLeaf(*root, K_MAX_NODES_PER_REF, true, [&](RE::NiAVObject& object) -> void {
-        if (isBorrowed(object)) {
-            gather.foreign = true;
-            return;
-        }
         const auto shape = view(object);
         if (!shape.has_value()) {
+            return;
+        }
+        if (isBorrowed(*shape->shape)) {
+            gather.borrowed = true;
             return;
         }
 
@@ -1543,8 +1555,8 @@ void ProjectedGeometry::collectWater(RE::NiAVObject& root)
             || geometry.skinInstance != nullptr) {
             return;
         }
-        if (isBorrowed(object)) {
-            gather.foreign = true;
+        if (isBorrowed(*shape)) {
+            gather.borrowed = true;
             return;
         }
         auto* const data = geometry.rendererData;
@@ -1604,8 +1616,14 @@ void ProjectedGeometry::finishGather(Clock::time_point now)
     }
     if (first) {
         cell.recheckAt = now + K_SETTLE_RECHECK;
-    } else if (gather.foreign) {
-        cell.recheckAt = now + K_FOREIGN_RECHECK;
+    }
+    // Ever less often while there is one: a plant is at rest again within seconds, but nothing
+    // says that a plugin means to give a shape back at all
+    if (gather.borrowed) {
+        cell.recheckAt = now + (K_BORROWED_RECHECK * (1 << std::min(cell.borrowedGathers, K_MAX_BORROWED_DOUBLINGS)));
+        ++cell.borrowedGathers;
+    } else {
+        cell.borrowedGathers = 0;
     }
 
     // Listed by shape, so that two gathers that found the same shapes list them alike, however

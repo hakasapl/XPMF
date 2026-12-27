@@ -175,8 +175,10 @@ private:
                                                                                 without pause and nothing shows */
     constexpr static std::chrono::milliseconds K_LOADING_DIRTY_WAIT {500};
     constexpr static std::chrono::seconds K_SETTLE_RECHECK {5}; /**< One more gather this long after the first */
-    constexpr static std::chrono::seconds K_FOREIGN_RECHECK {5}; /**< ...and one this long after a shape was found
-                                                                    drawing another plugin's data */
+    constexpr static std::chrono::seconds K_BORROWED_RECHECK {5}; /**< ...and one this long after a shape was found
+                                                                     drawing another plugin's data, twice as long
+                                                                     each time in a row that one still is... */
+    constexpr static int K_MAX_BORROWED_DOUBLINGS = 4; /**< ...this many times over */
     constexpr static std::chrono::seconds K_RECEIVER_TIMEOUT {6}; /**< Receivers stop waiting for busy neighbors */
     constexpr static std::chrono::seconds K_GRID_RESCAN {1}; /**< Loaded grid poll when no event asked for one */
     constexpr static std::chrono::seconds K_GARBAGE_INTERVAL {10}; /**< Unused variants are freed this often */
@@ -359,6 +361,8 @@ private:
         Clock::time_point lastDirtyAt;
         std::optional<Clock::time_point> recheckAt; /**< The one unconditional re-gather */
         int unreadyRetries {};
+        int borrowedGathers {}; /**< Gathers in a row, up to the last, that passed over a shape drawing another
+                                   plugin's data */
         std::uint64_t born {}; /**< s_epoch when the cell was first seen: a result of an epoch no later than
                                   that is of whatever stood under its key before */
         std::uint64_t epoch {}; /**< Of its last gather, 0 before the first; no two gathers of any cell share
@@ -404,7 +408,7 @@ private:
         std::vector<RE::NiPointer<RE::TESObjectREFR>> refs;
         std::size_t next {};
         bool unready {};
-        bool foreign {}; /**< Whether a shape was passed over for drawing another plugin's data just now */
+        bool borrowed {}; /**< Whether a shape was passed over for drawing another plugin's data just now */
         std::vector<Occluder> occluders;
         std::vector<Occluder> waters; /**< Placed water surfaces, rasterized like the occluders */
         std::vector<Receiver> receivers;
@@ -568,10 +572,13 @@ private:
     [[nodiscard]] static auto view(RE::NiAVObject& object) -> std::optional<ShapeView>;
 
     /**
-     * @brief Whether a shape draws another plugin's data just now (ProjectedVertexData::isForeign), and is
-     * to be left alone until it draws its own again
+     * @brief Whether a shape draws another plugin's data just now (KnownShapes, ProjectedVertexData::isPinned),
+     * and is to be left alone until it draws its own again
+     *
+     * A shape not seen before is put on record with what it draws. Any thread, for a clone not yet
+     * handed to the scene; the main thread otherwise.
      */
-    [[nodiscard]] static auto isBorrowed(RE::NiAVObject& object) -> bool;
+    [[nodiscard]] static auto isBorrowed(RE::BSTriShape& shape) -> bool;
 
     /**
      * @brief Whether an alpha property does nothing but cut pixels whose alpha falls below its threshold
@@ -836,15 +843,16 @@ private:
     // Main thread only; by the copy
     static inline std::unordered_map<const RE::NiAlphaProperty*, ScaledAlphaTest> s_alphaTests;
     /**
-     * @brief The shapes whose projection this plugin switched off (apply), pinned so that their
-     * addresses stay their own
+     * @brief The shapes whose projection this plugin switched off (apply)
+     *
+     * By address alone, which KnownShapes keeps theirs: every receiver is on its record, and a
+     * shape taken off it is taken off here as well. A reference here would keep it on the record.
      *
      * A receiver the next gather would otherwise not recognize: its Projected_UV flag is off, and
      * its projection color - all Clone3D leaves behind - is nothing to go by, since the engine's
      * property constructor gives every property one, alpha 1 included (see collectReference).
-     * Entries whose shape is gone are dropped with the other garbage.
      */
-    static inline std::unordered_map<const RE::BSTriShape*, RE::NiPointer<RE::BSTriShape>> s_switchedOff;
+    static inline std::unordered_set<const RE::BSTriShape*> s_switchedOff;
     static inline std::unordered_map<CellKey, Cell> s_cells;
     static inline std::uint64_t s_epoch = 0; /**< The last Cell::epoch given out */
     static inline Covers s_covers; /**< By the cell covered, loaded or not */
