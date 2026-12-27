@@ -142,7 +142,7 @@ public:
         float shelterFade {}; /**< World units over which it fades out under cover */
         float shelterRandomness {}; /**< World units the snow's edge under cover swings in and out along an eave at
                                        most, in waves of random depth (ShelterMap::Fade::distanceAt): 0 keeps it a
-                                       straight line half way through the fade; never out past the drip line */
+                                       straight line at one depth of the fade; never out past the drip line */
         bool waterFade {}; /**< Whether vertex alpha takes the projection off what lies under water - below the
                                  level of the cell's own water, or under a placed water plane - fading it out across
                                  the surface (WaterMask) */
@@ -301,7 +301,7 @@ private:
     constexpr static float DEFAULT_SHELTER_FADE = 64.0F; /**< About how far wind carries snow in under an eave */
     constexpr static float DEFAULT_SHELTER_RANDOMNESS = 32.0F; /**< Wind does not carry snow in evenly: with the
                                                                   default fade, from the drip line to its far end */
-    constexpr static float MAX_SHELTER_RANDOMNESS = 128.0F; /**< As far in as the fade itself goes */
+    constexpr static float MAX_SHELTER_RANDOMNESS = 128.0F; /**< Twice as far in as the default fade goes */
     constexpr static bool DEFAULT_WATER_FADE = false; /**< A profile without it looks as it always did */
     constexpr static float DEFAULT_WATER_FADE_RANDOMNESS = 16.0F; /**< Splash and spray do not reach up evenly */
     constexpr static float MAX_WATER_FADE_RANDOMNESS = 64.0F; /**< A bare band higher than that above the water is
@@ -309,10 +309,9 @@ private:
     constexpr static double MAX_ANGLE_LIMIT = 180.0; /**< cos(angle) is what the shader compares with; at 180 every
                                                         face is covered and past it there is nothing to say */
     constexpr static double MAX_SPECULAR_MULT = 10.0; /**< Ten times a mesh's own specular is as far as it goes */
-    constexpr static float MAX_SHELTER_FADE = 128.0F; /**< The shelter mask has been checked over 0 to 128 (0 a hard
-                                                        edge, 32 and 96 in game); every covered vertex searches
-                                                        this far for open sky, and past it the open vertices the
-                                                        mask may thin lie farther from an eave than looks right */
+    constexpr static float MAX_SHELTER_FADE = 512.0F; /**< The snow's edge half a house in under its roof. Every
+                                                        covered vertex searches this far for open sky, which
+                                                        ShelterMap::Tops keeps as cheap as a short search */
 
     static inline std::vector<Profile> s_profiles; /**< In file name order */
 

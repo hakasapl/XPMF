@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using namespace XPMF;
@@ -79,7 +81,48 @@ auto gradientNoise(float x,
     return std::lerp(south, north, blendY);
 }
 
+/**
+ * @brief Calls visit(nodeX, nodeY) for every node at Chebyshev distance `ring` from a node: the
+ * whole perimeter of the square, each node once
+ */
+template <typename Visit>
+void forEachOnRing(int centerX,
+                   int centerY,
+                   int ring,
+                   const Visit& visit)
+{
+    if (ring == 0) {
+        visit(centerX, centerY);
+        return;
+    }
+    for (int offset = -ring; offset <= ring; ++offset) {
+        visit(centerX + offset, centerY - ring);
+        visit(centerX + offset, centerY + ring);
+    }
+    for (int offset = -ring + 1; offset <= ring - 1; ++offset) {
+        visit(centerX - ring, centerY + offset);
+        visit(centerX + ring, centerY + offset);
+    }
+}
+
 } // namespace
+
+ShelterMap::Tops::Tops(Heights heights)
+    : nodes(std::move(heights))
+    , groups(static_cast<std::size_t>(K_GROUPS) * K_GROUPS,
+             Range {.lowest = std::numeric_limits<float>::max(),
+                    .highest = K_NOTHING})
+{
+    for (int nodeY = 0; nodeY < K_CELLS; ++nodeY) {
+        for (int nodeX = 0; nodeX < K_CELLS; ++nodeX) {
+            const float top = nodes[nodeIndex(nodeX, nodeY)];
+            Range& range = groups[(static_cast<std::size_t>(nodeY / K_GROUP) * K_GROUPS)
+                                  + static_cast<std::size_t>(nodeX / K_GROUP)];
+            range.lowest = std::min(range.lowest, top);
+            range.highest = std::max(range.highest, top);
+        }
+    }
+}
 
 auto ShelterMap::swing(float x,
                        float y) -> float
@@ -207,6 +250,28 @@ auto ShelterMap::Fade::of(float distance,
     return {.distance = distance, .power = std::log(edge) / std::log(plain), .edgeThrow = edgeThrow};
 }
 
+auto ShelterMap::Fade::even(float distance,
+                            float gone,
+                            float whole,
+                            float edgeThrow) -> Fade
+{
+    constexpr float MIN_BAND = 0.01F;
+    constexpr float HALF = 0.5F;
+    Fade fade {
+        .distance = distance, .isEven = true, .gone = std::clamp(gone, 0.0F, 1.0F - MIN_BAND), .edgeThrow = edgeThrow};
+    fade.whole = std::max(whole, fade.gone + MIN_BAND);
+    // Half gone is half way along the straight line, or sooner where the material does not show the
+    // projection whole to begin with
+    fade.edgeShare = 1.0F - (K_EVEN_SHARE * std::min(HALF / fade.shownInTheOpen(), 1.0F));
+    return fade;
+}
+
+auto ShelterMap::Fade::shownInTheOpen() const -> float
+{
+    const float t = std::min((1.0F - gone) / (whole - gone), 1.0F);
+    return t * t * (3.0F - (2.0F * t));
+}
+
 auto ShelterMap::Fade::distanceAt(const RE::NiPoint3& point) const -> float
 {
     if (edgeThrow <= 0.0F) {
@@ -219,8 +284,8 @@ auto ShelterMap::Fade::distanceAt(const RE::NiPoint3& point) const -> float
     constexpr float KNEE = 0.75F;
     constexpr float FLOOR = 0.25F;
     constexpr float MIN_DISTANCE = 1.0F;
-    const float usual = K_EDGE_DEPTH * distance;
-    return std::max(swungEdge(point, usual, edgeThrow, KNEE * usual, FLOOR * usual) / K_EDGE_DEPTH, MIN_DISTANCE);
+    const float usual = edgeShare * distance;
+    return std::max(swungEdge(point, usual, edgeThrow, KNEE * usual, FLOOR * usual) / edgeShare, MIN_DISTANCE);
 }
 
 auto ShelterMap::swungEdge(const RE::NiPoint3& point,
@@ -244,9 +309,36 @@ auto ShelterMap::Fade::at(float depth) const -> float
     if (depth <= 0.0F) {
         return 1.0F;
     }
+    if (depth >= distance) {
+        return 0.0F;
+    }
+    const float t = depth / distance;
+    if (isEven) {
+        constexpr float WHOLE_SHARE = 1.0F - K_EVEN_SHARE;
+        const float start = std::min(whole, 1.0F);
+        if (t < WHOLE_SHARE) {
+            return std::lerp(1.0F, start, t / WHOLE_SHARE); // nothing of this shows
+        }
+        // How much is to show, and the openness that shows that much: what shows is a smooth step
+        // of the openness between gone and whole (the shader's blend), so this is one inverted
+        const float shown = shownInTheOpen() * (1.0F - t) / K_EVEN_SHARE;
+        constexpr float THIRD = 1.0F / 3.0F;
+        const float step = 0.5F - std::sin(std::asin(std::clamp(1.0F - (2.0F * shown), -1.0F, 1.0F)) * THIRD);
+        return std::min(gone + ((whole - gone) * step), start);
+    }
     // A smooth step down over the distance, bent to the material
-    const float t = distance > 0.0F ? std::clamp(depth / distance, 0.0F, 1.0F) : 1.0F;
     return std::pow(1.0F - (t * t * (3.0F - (2.0F * t))), power);
+}
+
+auto ShelterMap::Field::mapOf(int cellX,
+                              int cellY) const -> const Tops*
+{
+    const int slotX = cellX - centerX + 1;
+    const int slotY = cellY - centerY + 1;
+    if (slotX < 0 || slotX >= K_BLOCK || slotY < 0 || slotY >= K_BLOCK) {
+        return nullptr;
+    }
+    return maps.at(static_cast<std::size_t>((slotY * K_BLOCK) + slotX)).get();
 }
 
 auto ShelterMap::Field::topAt(int nodeX,
@@ -254,13 +346,8 @@ auto ShelterMap::Field::topAt(int nodeX,
 {
     const int cellX = floorDiv(nodeX, K_CELLS);
     const int cellY = floorDiv(nodeY, K_CELLS);
-    const int slotX = cellX - centerX + 1;
-    const int slotY = cellY - centerY + 1;
-    if (slotX < 0 || slotX >= K_BLOCK || slotY < 0 || slotY >= K_BLOCK) {
-        return K_NOTHING;
-    }
-    const auto& map = maps.at(static_cast<std::size_t>((slotY * K_BLOCK) + slotX));
-    return map != nullptr ? (*map)[nodeIndex(nodeX - (cellX * K_CELLS), nodeY - (cellY * K_CELLS))] : K_NOTHING;
+    const Tops* const map = mapOf(cellX, cellY);
+    return map != nullptr ? map->nodes[nodeIndex(nodeX - (cellX * K_CELLS), nodeY - (cellY * K_CELLS))] : K_NOTHING;
 }
 
 auto ShelterMap::cellOf(float coordinate) -> int { return static_cast<int>(std::floor(coordinate / K_CELL_SIZE)); }
@@ -290,87 +377,112 @@ auto ShelterMap::Field::isCovered(const RE::NiPoint3& point,
         return false;
     }
     // ...and in one of the four blocks of four nodes that node is a corner of
-    for (int blockY = nodeY - 1; blockY <= nodeY; ++blockY) {
-        for (int blockX = nodeX - 1; blockX <= nodeX; ++blockX) {
-            if (covered(blockX, blockY) && covered(blockX + 1, blockY) && covered(blockX, blockY + 1)
-                && covered(blockX + 1, blockY + 1)) {
-                return true;
+    const auto sideCovered = [&](int blockY) -> bool {
+        return covered(nodeX, blockY)
+            && ((covered(nodeX - 1, nodeY) && covered(nodeX - 1, blockY))
+                || (covered(nodeX + 1, nodeY) && covered(nodeX + 1, blockY)));
+    };
+    return sideCovered(nodeY - 1) || sideCovered(nodeY + 1);
+}
+
+auto ShelterMap::Field::nearestColumnSq(const RE::NiPoint3& point,
+                                        const Slope& slope,
+                                        bool covered,
+                                        float reach) const -> float
+{
+    float nearestSq = reach * reach;
+    const auto offsetSq = [](int node, float coordinate) -> float {
+        const float delta = (static_cast<float>(node) * K_SPACING) - coordinate;
+        return delta * delta;
+    };
+    const int nodeX = nearestNodeOf(point.x);
+    const int nodeY = nearestNodeOf(point.y);
+
+    const auto lookInto = [&](int groupX, int groupY) -> void {
+        const int west = groupX * K_GROUP;
+        const int south = groupY * K_GROUP;
+        const int east = west + K_GROUP - 1;
+        const int north = south + K_GROUP - 1;
+        const float leastSq
+            = offsetSq(std::clamp(nodeX, west, east), point.x) + offsetSq(std::clamp(nodeY, south, north), point.y);
+        if (leastSq >= nearestSq) {
+            return;
+        }
+        const int cellX = floorDiv(west, K_CELLS);
+        const int cellY = floorDiv(south, K_CELLS);
+        const Tops* const map = mapOf(cellX, cellY);
+        if (map == nullptr) {
+            nearestSq = covered ? nearestSq : leastSq; // nothing stands there
+            return;
+        }
+        const int localX = west - (cellX * K_CELLS);
+        const int localY = south - (cellY * K_CELLS);
+        const Tops::Range& range = map->groups[(static_cast<std::size_t>(localY / K_GROUP) * K_GROUPS)
+                                               + static_cast<std::size_t>(localX / K_GROUP)];
+        // The point's surface is a plane, so over the group it is highest at one corner and
+        // lowest at the one across
+        const bool eastUp = slope.dzdx > 0.0F;
+        const bool northUp = slope.dzdy > 0.0F;
+        if (range.lowest > ceilingAt(point, slope, eastUp ? east : west, northUp ? north : south)) {
+            nearestSq = covered ? leastSq : nearestSq; // every node of it is covered
+            return;
+        }
+        if (range.highest <= ceilingAt(point, slope, eastUp ? west : east, northUp ? south : north)) {
+            nearestSq = covered ? nearestSq : leastSq; // every node of it is open
+            return;
+        }
+
+        // Some of each: row by row, the nearest to either side of the point
+        std::array<float, K_GROUP> ceiling {}; // on the point's own row; ceilingAt's sum, taken apart
+        for (int column = 0; column < K_GROUP; ++column) {
+            ceiling[column]
+                = point.z + K_CLEARANCE + (slope.dzdx * ((static_cast<float>(west + column) * K_SPACING) - point.x));
+        }
+        const int split = std::clamp(nodeX - west + 1, 0, K_GROUP); // columns up to the point's nearest
+        for (int row = 0; row < K_GROUP; ++row) {
+            const float rowSq = offsetSq(south + row, point.y);
+            if (rowSq >= nearestSq) {
+                continue;
+            }
+            const float rise = slope.dzdy * ((static_cast<float>(south + row) * K_SPACING) - point.y);
+            const float* const tops = &map->nodes[nodeIndex(localX, localY + row)];
+            std::uint32_t found = 0; // a bit per column that is what is looked for
+            for (int column = 0; column < K_GROUP; ++column) {
+                found |= static_cast<std::uint32_t>((tops[column] > ceiling[column] + rise) == covered) << column;
+            }
+            if (const std::uint32_t before = found & ((1U << split) - 1U); before != 0) {
+                nearestSq = std::min(nearestSq, offsetSq(west + std::bit_width(before) - 1, point.x) + rowSq);
+            }
+            if (const std::uint32_t after = found >> split; after != 0) {
+                nearestSq = std::min(nearestSq, offsetSq(west + split + std::countr_zero(after), point.x) + rowSq);
             }
         }
-    }
-    return false;
-}
+    };
 
-namespace {
-
-/**
- * @brief Calls visit(nodeX, nodeY) for every node at Chebyshev distance `ring` from a node: the
- * whole perimeter of the square, each node once
- */
-template <typename Visit>
-void forEachOnRing(int centerX,
-                   int centerY,
-                   int ring,
-                   const Visit& visit)
-{
-    if (ring == 0) {
-        visit(centerX, centerY);
-        return;
-    }
-    for (int offset = -ring; offset <= ring; ++offset) {
-        visit(centerX + offset, centerY - ring);
-        visit(centerX + offset, centerY + ring);
-    }
-    for (int offset = -ring + 1; offset <= ring - 1; ++offset) {
-        visit(centerX - ring, centerY + offset);
-        visit(centerX + ring, centerY + offset);
-    }
-}
-
-/**
- * @brief The least distance a point within half a spacing of a node can have to any node of the
- * ring at Chebyshev distance `ring` around it
- */
-auto leastRingDistance(int ring) -> float
-{
+    // Group by group, in rings out from the point's own, for as long as a ring can have anything
+    // nearer: the point is within half a spacing of its nearest node, so every node of a ring
+    // lies farther off than the groups between are wide, less that
+    const int ownX = floorDiv(nodeX, K_GROUP);
+    const int ownY = floorDiv(nodeY, K_GROUP);
     constexpr float HALF = 0.5F;
-    return (static_cast<float>(ring) - HALF) * ShelterMap::K_SPACING;
+    lookInto(ownX, ownY);
+    for (int ring = 1;; ++ring) {
+        const float least = ((static_cast<float>(ring - 1) * static_cast<float>(K_GROUP)) + HALF) * K_SPACING;
+        if (least * least >= nearestSq) {
+            break;
+        }
+        forEachOnRing(ownX, ownY, ring, lookInto);
+    }
+    return nearestSq;
 }
-
-} // namespace
 
 auto ShelterMap::Field::depthUnderCover(const RE::NiPoint3& point,
                                         const Slope& slope,
                                         float reach) const -> float
 {
-    if (!isCovered(point, slope)) {
-        return 0.0F;
-    }
-    const int nodeX = nearestNodeOf(point.x);
-    const int nodeY = nearestNodeOf(point.y);
-
-    // Distance to the nearest column that is open at this height - the drip line, from inside.
-    // Ring by ring out from the nearest node, which is up to half a spacing from the point (hence
-    // the half spacing more of radius): once no node of the next ring can be nearer than the best
-    // column found, the rest cannot either, which next to a drip line - where most of the asking
-    // happens - ends the search after a ring or two
+    // Distance to the nearest column that is open at this height - the drip line, from inside
     constexpr float HALF_SPACING = K_SPACING * 0.5F;
-    const int radius = static_cast<int>(std::ceil((reach + HALF_SPACING) / K_SPACING));
-    float nearestSq = reach * reach;
-    for (int ring = 0; ring <= radius; ++ring) {
-        const float least = leastRingDistance(ring);
-        if (ring > 0 && least * least >= nearestSq) {
-            break;
-        }
-        forEachOnRing(nodeX, nodeY, ring, [&](int columnX, int columnY) -> void {
-            if (topAt(columnX, columnY) > ceilingAt(point, slope, columnX, columnY)) {
-                return;
-            }
-            const float deltaX = (static_cast<float>(columnX) * K_SPACING) - point.x;
-            const float deltaY = (static_cast<float>(columnY) * K_SPACING) - point.y;
-            nearestSq = std::min(nearestSq, (deltaX * deltaX) + (deltaY * deltaY));
-        });
-    }
+    const float nearestSq = nearestColumnSq(point, slope, false, reach);
     // The drip line runs somewhere between that open column and the covered one before it; half a
     // spacing is the unbiased guess (measuring to the node itself reads 0 to K_SPACING too deep)
     return std::max(std::sqrt(nearestSq) - HALF_SPACING, 0.0F);
@@ -380,35 +492,19 @@ auto ShelterMap::Field::distanceToCover(const RE::NiPoint3& point,
                                         const Slope& slope,
                                         float reach) const -> float
 {
-    const int nodeX = nearestNodeOf(point.x);
-    const int nodeY = nearestNodeOf(point.y);
+    // Looked for half a spacing past where it stops mattering, so that a column just that far off
+    // and none at all both come out as more than reach
     constexpr float HALF_SPACING = K_SPACING * 0.5F;
-    const int radius = static_cast<int>(std::ceil((reach + HALF_SPACING) / K_SPACING));
-    float nearestSq = std::numeric_limits<float>::max();
-    for (int ring = 0; ring <= radius; ++ring) { // ring by ring, as depthUnderCover does
-        const float least = leastRingDistance(ring);
-        if (ring > 0 && least * least >= nearestSq) {
-            break;
-        }
-        forEachOnRing(nodeX, nodeY, ring, [&](int columnX, int columnY) -> void {
-            if (topAt(columnX, columnY) <= ceilingAt(point, slope, columnX, columnY)) {
-                return;
-            }
-            const float deltaX = (static_cast<float>(columnX) * K_SPACING) - point.x;
-            const float deltaY = (static_cast<float>(columnY) * K_SPACING) - point.y;
-            nearestSq = std::min(nearestSq, (deltaX * deltaX) + (deltaY * deltaY));
-        });
-    }
-    if (nearestSq == std::numeric_limits<float>::max()) {
-        return reach + K_SPACING; // nothing covered within the window: well clear of any cover
-    }
-    return std::max(std::sqrt(nearestSq) - HALF_SPACING, 0.0F);
+    return std::max(std::sqrt(nearestColumnSq(point, slope, true, reach + K_SPACING)) - HALF_SPACING, 0.0F);
 }
 
 auto ShelterMap::Field::opennessAt(const RE::NiPoint3& point,
                                    const Slope& slope,
                                    const Fade& fade) const -> float
 {
+    if (!isCovered(point, slope)) {
+        return 1.0F; // most points; the swing and the search are for the others
+    }
     // The fade as it is here (swung), plus the spacing depthUnderCover's estimate gives up: a
     // point deep under cover has to be able to reach 0, or nothing ever counts as covered
     Fade here = fade;
@@ -565,12 +661,12 @@ void ShelterMap::Field::settleOpenness(std::span<const RE::NiPoint3> positions,
         }
         // Interpolated openness runs from 1 at the open end to the covered vertex's value; it has
         // to pass edgeOpenness at the target fraction, which fixes that value. The edge lies
-        // K_EDGE_DEPTH of the fade in from where cover begins, the fade as it is at that spot
+        // edgeShare of the fade in from where cover begins, the fade as it is at that spot
         constexpr float MIN_TARGET = 0.05F;
         const float openShare = inTheOpen(open, covered, slope);
         const RE::NiPoint3 dripLine = positions[open] + ((positions[covered] - positions[open]) * openShare);
         const float target
-            = std::clamp(openShare + (K_EDGE_DEPTH * fade.distanceAt(dripLine) / length), MIN_TARGET, 1.0F);
+            = std::clamp(openShare + (fade.edgeShare * fade.distanceAt(dripLine) / length), MIN_TARGET, 1.0F);
         const float needed = 1.0F - ((1.0F - edgeOpenness) / target);
         if (!stands(covered)) {
             openness[covered] = std::max(openness[covered], std::clamp(needed, 0.0F, 1.0F));
@@ -606,8 +702,11 @@ void ShelterMap::Field::settleOpenness(std::span<const RE::NiPoint3> positions,
     // wide along the eave. A vertex with an edge running away from cover is anchored in the open
     // and keeps its snow, whatever a long edge under a roof asks of it; an edge running along an
     // eave anchors nothing, its whole length being close to cover. An edge whose covered end is
-    // itself above edgeOpenness is snowy to that end and beyond the open end's reach.
-    const float dripLineReach = std::max(0.5F * fade.distance, K_SPACING);
+    // itself above edgeOpenness is snowy to that end and beyond the open end's reach. The strip
+    // stops growing with the fade where thinning any farther out would show as snow missing in the
+    // open: a wide fade is for what lies under the roof
+    constexpr float MAX_DRIP_LINE_REACH = 64.0F;
+    const float dripLineReach = std::clamp(0.5F * fade.distance, K_SPACING, MAX_DRIP_LINE_REACH);
     std::vector<float> wanted(positions.size(), 1.0F); // the lowest value any overrun asks of an open vertex
     for (const auto& overrun : overruns) {
         const float coveredEnd = openness[overrun.covered];
@@ -695,19 +794,19 @@ auto ShelterMap::judge(const Tally& counts,
     return counts.buried == counts.holders ? Verdict::SHELTERED : Verdict::PARTIAL;
 }
 
-auto ShelterMap::combine(const std::vector<std::shared_ptr<const Heights>>& layers) -> std::shared_ptr<const Heights>
+auto ShelterMap::combine(const std::vector<std::shared_ptr<const Heights>>& layers) -> std::shared_ptr<const Tops>
 {
-    std::shared_ptr<Heights> combined;
+    Heights combined;
     for (const auto& layer : layers) {
         if (layer == nullptr || layer->empty()) {
             continue;
         }
-        if (combined == nullptr) {
-            combined = std::make_shared<Heights>(*layer);
+        if (combined.empty()) {
+            combined = *layer;
             continue;
         }
         std::ranges::transform(
-            *combined, *layer, combined->begin(), [](float lhs, float rhs) -> float { return std::max(lhs, rhs); });
+            combined, *layer, combined.begin(), [](float lhs, float rhs) -> float { return std::max(lhs, rhs); });
     }
-    return combined;
+    return combined.empty() ? nullptr : std::make_shared<const Tops>(std::move(combined));
 }

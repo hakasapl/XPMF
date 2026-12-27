@@ -71,8 +71,9 @@ namespace XPMF {
  *    that finds what the last one left sets no judging off: the cell's receivers keep their last
  *    judgement, and height layers that come back as they were leave their maps as they are. Behind a
  *    loading screen nothing is seen until it goes, so the pass hurries while one is up: shorter
- *    waits, longer slices, the worker at normal priority - the point being that what is under a
- *    roof is bare by the time the screen fades in, not a second after.
+ *    waits, longer slices, the worker at normal priority with a few threads to help it judge, the
+ *    nearest cells first - the point being that what is under a roof is bare by the time the
+ *    screen fades in, not a second after.
  *  - A below-normal-priority worker rasterizes the occluders into height layers (one per cell
  *    they reach, see ShelterMap; each is kept whether the cell it lies over is loaded or not,
  *    see Cover) and, once the 3x3 cells around a receiver's cell are quiet,
@@ -80,8 +81,9 @@ namespace XPMF {
  *    judgement waits for its own roofs only, its neighbors' coming in over the next seconds and a
  *    second pass following them; every later one waits for the whole neighborhood. In the open ->
  *    keeps the shared variant, partly covered -> a private variant whose alpha fades with the
- *    distance under cover, a distance that swings in and out along the eave by the profile's
- *    shelterRandomness (ShelterMap::Fade::distanceAt) (and, with roofShelterFixVertices, with the vertices
+ *    distance under cover, evenly over most of the shelterFade (ShelterMap::Fade::even), a distance
+ *    that swings in and out along the eave by the profile's shelterRandomness
+ *    (ShelterMap::Fade::distanceAt) (and, with roofShelterFixVertices, with the vertices
  *    ShelterRefinement adds where the mesh is too coarse to carry that fade, cut into every
  *    shape of the model drawing the same triangles as well, see ShelterTwins), sheltered -> its
  *    projected snow is switched off (the Projected_UV
@@ -180,10 +182,16 @@ private:
     constexpr static std::chrono::seconds K_GARBAGE_INTERVAL {10}; /**< Unused variants are freed this often */
     constexpr static int K_MAX_UNREADY_RETRIES = 3; /**< Re-gathers for references whose 3D had no world transform */
     constexpr static std::size_t K_MAX_NODES_PER_REF = 4096; /**< Scene graph nodes walked per reference */
+    constexpr static std::size_t K_MAX_JUDGING_THREADS = 6; /**< Threads that judge a cell's shapes behind a
+                                                               loading screen, the worker included */
+    constexpr static std::size_t K_MIN_SHARE = 8; /**< Shapes per such thread that are worth starting it for */
     constexpr static std::size_t K_APPLY_BATCH = 48; /**< Renderer data swaps per slice */
+    constexpr static std::size_t K_LOADING_APPLY_BATCH = 256; /**< ...behind a loading screen */
     constexpr static std::size_t K_RETIRE_BATCH = 256; /**< Pinned records let go per slice */
     constexpr static float K_BLEND_FLOOR = -0.1F; /**< Projection weight at which the shader's snow blend
                                                      reaches nothing: smoothstep(0, 1, 5 * (0.1 + weight)) */
+    constexpr static float K_NOISE_SPREAD = 0.127F; /**< Standard deviation of the vanilla coverage noise; another
+                                                       one only makes the fade under cover a little less even */
     constexpr static float K_NORMAL_MAP_SAFETY = 0.85F; /**< Per pixel normals lean further up than the vertex
                                                            normal; "just gone" alpha is lowered by this much
                                                            so bumps under cover stay bare */
@@ -304,6 +312,7 @@ private:
         ShelterMap::Field field;
         WaterMask::Water water; /**< Filled in when a profile disables water */
         std::vector<Receiver> receivers;
+        bool hurried {}; /**< Set off behind a loading screen: judged on several threads (shareOut) */
     };
 
     struct RasterResult {
@@ -385,7 +394,7 @@ private:
      */
     struct Cover {
         std::unordered_map<CellKey, std::shared_ptr<const ShelterMap::Heights>> layers; /**< By source cell */
-        std::shared_ptr<const ShelterMap::Heights> map; /**< Maximum over the layers */
+        std::shared_ptr<const ShelterMap::Tops> map; /**< Maximum over the layers */
         std::uint64_t version {}; /**< Of map; never 0, and no two maps of any cover ever share one */
     };
 
@@ -697,6 +706,8 @@ private:
                           WaterMask::Water& water);
 
     [[nodiscard]] static auto neighborhoodBusy(const Cell& cell) -> bool;
+    using CellCoordinates = std::pair<int, int>; /**< X, then Y */
+    [[nodiscard]] static auto playerCell() -> CellCoordinates; /**< (0, 0) without a player */
     static void retire(std::vector<Occluder>& occluders);
     static void retire(std::vector<Receiver>& receivers);
     [[nodiscard]] static auto hasWork() -> bool;
@@ -727,6 +738,21 @@ private:
         std::vector<float> coverOpenness; /**< Per vertex, the cover the colors measure on their own, where the
                                              profile neutralizes them and shelters nothing */
     };
+
+    /**
+     * @brief Does a number of independent pieces of work, each once: on this thread alone, or behind
+     * a loading screen on a few more with it; returns when all are done
+     *
+     * What judging does besides reading its receiver and the field is count (atomics), build vertex
+     * data (ProjectedVertexData, which the loader threads are in at the same time anyway) and log.
+     *
+     * @param hurried Whether to bring in more threads
+     * @param work Called with the number of a piece and scratch vectors of the calling thread's own
+     */
+    static void shareOut(std::size_t pieces,
+                         bool hurried,
+                         const std::function<void(std::size_t,
+                                                  Scratch&)>& work);
 
     /**
      * @brief What a refined shape hands the twins that draw its triangles (ShelterTwins)
